@@ -52,7 +52,6 @@ jobs:
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
-
           android {
               namespace = "com.jess.app"
               compileSdk = 34
@@ -80,13 +79,11 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
               <queries>
                   <intent>
                       <action android:name="android.speech.RecognitionService" />
                   </intent>
               </queries>
-
               <application
                   android:label="Jess"
                   android:allowBackup="false"
@@ -130,6 +127,9 @@ jobs:
           import android.speech.tts.UtteranceProgressListener
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.net.URLEncoder
+          import java.text.SimpleDateFormat
+          import java.util.Date
           import java.util.Locale
           import org.json.JSONArray
           import org.json.JSONObject
@@ -139,6 +139,7 @@ jobs:
               @Volatile var state = "sleep" // sleep | awake | thinking | speaking
               @Volatile var running = false
               @Volatile var heard = ""
+              @Volatile var notice = ""
               val log = ArrayList<String>()
               var onChange: (() -> Unit)? = null
 
@@ -150,8 +151,182 @@ jobs:
                   notifyChange()
               }
 
+              fun clear() {
+                  synchronized(log) { log.clear() }
+                  heard = ""
+                  notice = ""
+                  notifyChange()
+              }
+
               fun notifyChange() {
                   Handler(Looper.getMainLooper()).post { onChange?.invoke() }
+              }
+          }
+
+          /** اتصالات الشبكة: Gemini والترجمة. */
+          object Ai {
+              // يُجرَّب بالترتيب؛ إن لم يوجد نموذج (404) ننتقل إلى التالي ونتذكر الذي نجح
+              private val MODELS = listOf("gemini-3.7-flash", "gemini-3.5-flash", "gemini-flash-latest")
+              @Volatile private var working = ""
+
+              private const val SYSTEM =
+                  "You are Jess, a friendly voice assistant. Reply in the same language as the user (Arabic or English). " +
+                  "Give a complete, clear answer in plain spoken text: no markdown, no lists, no emojis, usually under 120 words. " +
+                  "Treat every question as brand new. If the user asks something you were asked before, give the full answer again " +
+                  "with exactly the same level of detail. Never shorten it, never summarize it, never say you already answered, " +
+                  "and never refer to an earlier answer."
+
+              fun why(e: Exception): String = when {
+                  e is java.net.UnknownHostException || e is java.net.ConnectException -> "no internet"
+                  e is java.net.SocketTimeoutException -> "timeout"
+                  else -> e.message ?: e.javaClass.simpleName
+              }
+
+              private class Resp(val code: Int, val text: String)
+
+              private fun body(contents: JSONArray, thinking: Boolean): JSONObject {
+                  val gen = JSONObject().put("temperature", 0.3).put("maxOutputTokens", 1024)
+                  if (thinking) gen.put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+                  return JSONObject()
+                      .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
+                      .put("contents", contents)
+                      .put("generationConfig", gen)
+              }
+
+              private fun post(model: String, key: String, b: JSONObject): Resp {
+                  val c = URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent")
+                      .openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 8000
+                  c.readTimeout = 25000
+                  c.doOutput = true
+                  c.setRequestProperty("content-type", "application/json")
+                  c.setRequestProperty("x-goog-api-key", key)
+                  c.outputStream.use { it.write(b.toString().toByteArray(Charsets.UTF_8)) }
+                  val code = c.responseCode
+                  val stream = if (code in 200..299) c.inputStream else c.errorStream
+                  val s = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                  return Resp(code, s)
+              }
+
+              private fun errMsg(s: String): String =
+                  try { JSONObject(s).getJSONObject("error").getString("message") } catch (e: Exception) { s.take(120) }
+
+              private fun parse(s: String): String {
+                  val j = JSONObject(s)
+                  val cands = j.optJSONArray("candidates")
+                  if (cands == null || cands.length() == 0) {
+                      val br = j.optJSONObject("promptFeedback")?.optString("blockReason") ?: ""
+                      throw Exception(if (br.isNotEmpty()) "blocked: " + br else "empty reply")
+                  }
+                  val parts = cands.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
+                  val sb = StringBuilder()
+                  if (parts != null) {
+                      for (i in 0 until parts.length()) {
+                          val p = parts.getJSONObject(i)
+                          if (!p.optBoolean("thought", false)) sb.append(p.optString("text"))
+                      }
+                  }
+                  val out = sb.toString().replace("*", "").replace("#", "").trim()
+                  if (out.isEmpty()) throw Exception("empty reply")
+                  return out
+              }
+
+              /** كل سؤال يُرسل ومعه الأدوار السابقة في hist فقط؛ مع التكرار نرسله مستقلاً (hist فارغة). */
+              fun call(key: String, text: String, hist: List<Pair<String, String>>): String {
+                  val contents = JSONArray()
+                  for (p in hist) {
+                      contents.put(
+                          JSONObject().put("role", if (p.first == "user") "user" else "model")
+                              .put("parts", JSONArray().put(JSONObject().put("text", p.second)))
+                      )
+                  }
+                  contents.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
+                  val list = ArrayList<String>()
+                  if (working.isNotEmpty()) list.add(working)
+                  for (m in MODELS) if (!list.contains(m)) list.add(m)
+                  var last = "no model available"
+                  for (m in list) {
+                      var r = post(m, key, body(contents, true))
+                      if (r.code == 400) r = post(m, key, body(contents, false))
+                      if (r.code == 404) {
+                          last = "model " + m + " not found"
+                          continue
+                      }
+                      if (r.code !in 200..299) throw Exception("API " + r.code + ": " + errMsg(r.text))
+                      working = m
+                      return parse(r.text)
+                  }
+                  throw Exception(last)
+              }
+
+              fun translate(q: String): String {
+                  val ar = q.any { it in '\u0600'..'\u06FF' }
+                  val pair = if (ar) "ar|en" else "en|ar"
+                  val url = "https://api.mymemory.translated.net/get?q=" + URLEncoder.encode(q, "UTF-8") +
+                      "&langpair=" + URLEncoder.encode(pair, "UTF-8")
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 8000
+                  c.readTimeout = 10000
+                  val s = c.inputStream.bufferedReader().use { it.readText() }
+                  val out = JSONObject(s).getJSONObject("responseData").getString("translatedText")
+                  if (out.isBlank()) throw Exception("empty")
+                  return out
+              }
+          }
+
+          /** حاسبة صغيرة وآمنة (+ - * /) بدون أي تنفيذ كود. */
+          private class ExprParser(val s: String) {
+              var i = 0
+
+              fun ws() {
+                  while (i < s.length && s[i] == ' ') i++
+              }
+
+              fun expr(): Double {
+                  var v = term()
+                  while (true) {
+                      ws()
+                      if (i < s.length && s[i] == '+') {
+                          i++
+                          v += term()
+                      } else if (i < s.length && s[i] == '-') {
+                          i++
+                          v -= term()
+                      } else {
+                          return v
+                      }
+                  }
+              }
+
+              fun term(): Double {
+                  var v = num()
+                  while (true) {
+                      ws()
+                      if (i < s.length && s[i] == '*') {
+                          i++
+                          v *= num()
+                      } else if (i < s.length && s[i] == '/') {
+                          i++
+                          v /= num()
+                      } else {
+                          return v
+                      }
+                  }
+              }
+
+              fun num(): Double {
+                  ws()
+                  var neg = false
+                  if (i < s.length && s[i] == '-') {
+                      neg = true
+                      i++
+                      ws()
+                  }
+                  val st = i
+                  while (i < s.length && (s[i].isDigit() || s[i] == '.')) i++
+                  val d = s.substring(st, i).toDouble()
+                  return if (neg) -d else d
               }
           }
 
@@ -162,28 +337,45 @@ jobs:
                   const val ACTION_WAKE = "com.jess.app.WAKE"
                   const val ACTION_SLEEP = "com.jess.app.SLEEP"
                   const val ACTION_STOP = "com.jess.app.STOP"
+                  const val ACTION_ASK = "com.jess.app.ASK"
+                  const val ACTION_CLEAR = "com.jess.app.CLEAR"
+                  const val ACTION_REPLAY = "com.jess.app.REPLAY"
+                  const val EXTRA_TEXT = "text"
                   private const val CHANNEL = "jess_listen"
-                  private const val SYSTEM =
-                      "You are Jess, a voice assistant. Answer in the user's language in one to three short spoken sentences. No markdown, no lists, no emojis."
 
                   // أي كلمة تشبه الاسم تُقبل لأن التعرف على الصوت يخطئ في سماع Jess أحياناً
-                  private const val NAME = """(j\w{1,6}|ch\w{2,5}|g[ae]s\w*|yes\w*|جي\S*|جا\S*|جس\S*)"""
-                  private val WAKE = Regex("""wake\s*-?\s*up[\s,]+""" + NAME, RegexOption.IGNORE_CASE)
-                  private val SLEEP = Regex("""(stop(\s+it)?|go\s+to\s+sleep|sleep)[\s,]+""" + NAME, RegexOption.IGNORE_CASE)
-                  private val WAKE_AR = Regex("""(ويك|واك)\s*(اب|آب|أب)[\s,]+""" + NAME)
-                  private val SLEEP_AR = Regex("""((ستوب|ستاب)(\s+(ات|إت|it))?|(غو|جو|قو)\s*تو\s*(سليب|سلب))[\s,]+""" + NAME)
+                  private const val NAME = "(?:jess\\w{0,3}|jes\\w?|jas+|jest|gess|chess|yes|جيس\\S*|جس\\S*|جاس\\S*|جيز\\S*)"
+                  private val WAKE = Regex(
+                      "(?:wake ?up|wakeup|ويك ?اب|ويكاب|وايك ?اب|واك ?اب|اصحي|صحي|استيقظي|استيقظ|فعلي|فعل|شغلي|شغل) ?(?:يا )?" + NAME
+                  )
+                  private val SLEEP = Regex(
+                      "(?:stop(?: it)?|go to sleep|sleep|shut up|be quiet|good ?night|وقف|توقف|ايقاف|اوقف|نام|نم|اسكت|ستوب|ستاب|غو تو سليب|جو تو سليب|قو تو سليب) ?(?:يا )?" + NAME
+                  )
+                  private val SLEEP_BARE = Regex(
+                      "^(?:stop(?: it)?|go to sleep|sleep|shut up|be quiet|وقف|توقف|ايقاف|اوقف|نام|نم|اسكت|ستوب)$"
+                  )
               }
 
               private val main = Handler(Looper.getMainLooper())
               private var rec: SpeechRecognizer? = null
               private var tts: TextToSpeech? = null
               private var ttsReady = false
+              private var ttsWarned = false
               private var speaking = false
               private var destroyed = false
               private var epoch = 0
               private var fails = 0
+              private var curUtt = ""
+              private var autoLang = "en-US"
+              private var lastQ = ""
+              private var repeatCount = 0
+              private var lastFull = ""
               private val history = ArrayList<Pair<String, String>>()
               private val restartRun = Runnable { startRec() }
+              private val ttsWatch = Runnable {
+                  try { tts?.stop() } catch (e: Exception) {}
+                  speechFinished()
+              }
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -199,7 +391,7 @@ jobs:
                   }
                   Bus.running = true
                   Bus.state = "sleep"
-                  Bus.add("بدأ الاستماع. قل: Wake up Jess")
+                  Bus.add("بدأ الاستماع. قل: Wake up Jess أو «صحي جيس»")
                   tts = TextToSpeech(this, this)
                   restartLater(300)
               }
@@ -208,9 +400,13 @@ jobs:
                   ttsReady = status == TextToSpeech.SUCCESS
                   tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                       override fun onStart(utteranceId: String?) {}
-                      override fun onDone(utteranceId: String?) { main.post { speechFinished() } }
+                      override fun onDone(utteranceId: String?) {
+                          main.post { if (utteranceId == curUtt) speechFinished() }
+                      }
                       @Suppress("OVERRIDE_DEPRECATION")
-                      override fun onError(utteranceId: String?) { main.post { speechFinished() } }
+                      override fun onError(utteranceId: String?) {
+                          main.post { if (utteranceId == curUtt) speechFinished() }
+                      }
                   })
               }
 
@@ -219,6 +415,20 @@ jobs:
                       ACTION_WAKE -> wakeUp("يدوي")
                       ACTION_SLEEP -> goSleep("يدوي")
                       ACTION_STOP -> stopSelf()
+                      ACTION_CLEAR -> {
+                          history.clear()
+                          lastQ = ""
+                          repeatCount = 0
+                          lastFull = ""
+                      }
+                      ACTION_REPLAY -> replayLast()
+                      ACTION_ASK -> {
+                          val t = intent?.getStringExtra(EXTRA_TEXT)?.trim() ?: ""
+                          if (t.isNotEmpty()) {
+                              if (Bus.state == "sleep") setState("awake")
+                              ask(t)
+                          }
+                      }
                   }
                   return START_NOT_STICKY
               }
@@ -263,29 +473,51 @@ jobs:
                   Bus.notifyChange()
               }
 
-              private fun lang(): String =
-                  getSharedPreferences("jess", Context.MODE_PRIVATE).getString("lang", "en-US") ?: "en-US"
+              // ---------- اللغة ----------
+              private fun sp() = getSharedPreferences("jess", Context.MODE_PRIVATE)
+              private fun langPref(): String = sp().getString("lang", "auto") ?: "auto"
+              private fun lang(): String {
+                  val p = langPref()
+                  return if (p == "auto") autoLang else p
+              }
+              private fun isAr(): Boolean = lang().startsWith("ar")
+              private fun hasAr(s: String): Boolean = s.any { it in '\u0600'..'\u06FF' }
+
+              private fun norm(s: String): String {
+                  val sb = StringBuilder()
+                  for (ch in s.lowercase(Locale.ROOT)) {
+                      when {
+                          ch in '\u064B'..'\u065F' || ch == '\u0670' || ch == '\u0640' -> {}
+                          ch == 'أ' || ch == 'إ' || ch == 'آ' || ch == 'ٱ' -> sb.append('ا')
+                          ch == 'ى' -> sb.append('ي')
+                          ch == 'ة' -> sb.append('ه')
+                          ch.isLetterOrDigit() -> sb.append(ch)
+                          else -> sb.append(' ')
+                      }
+                  }
+                  return sb.toString().replace(Regex("\\s+"), " ").trim()
+              }
 
               // ---------- التفعيل والإيقاف ----------
               private fun wakeUp(src: String) {
                   if (Bus.state != "sleep") return
                   setState("awake")
-                  Bus.add("استيقظ Jess ($src)")
-                  say(if (lang().startsWith("ar")) "نعم؟" else "Yes?")
+                  Bus.add("استيقظ Jess (" + src + ")")
+                  say(if (isAr()) "نعم؟" else "Yes?")
               }
 
               private fun goSleep(src: String) {
                   if (Bus.state == "sleep") return
                   epoch++ // يلغي أي رد قادم من الذكاء الاصطناعي
-                  try { tts?.stop() } catch (e: Exception) {}
-                  speaking = false
+                  interruptSpeech()
                   setState("sleep")
-                  Bus.add("عاد Jess إلى السكون ($src)")
+                  Bus.add("عاد Jess إلى السكون (" + src + ")")
                   restartLater(300)
               }
 
-              private fun isWake(t: String) = WAKE.containsMatchIn(t) || WAKE_AR.containsMatchIn(t)
-              private fun isSleep(t: String) = SLEEP.containsMatchIn(t) || SLEEP_AR.containsMatchIn(t)
+              private fun isWake(n: String): Boolean = WAKE.containsMatchIn(n)
+              private fun isSleep(n: String): Boolean =
+                  SLEEP.containsMatchIn(n) || (Bus.state != "sleep" && SLEEP_BARE.matches(n))
 
               // ---------- الاستماع ----------
               private fun restartLater(ms: Long) {
@@ -308,9 +540,14 @@ jobs:
                       rec = SpeechRecognizer.createSpeechRecognizer(this)
                       rec?.setRecognitionListener(listener)
                   }
+                  val l = lang()
                   val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                   i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang())
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, l)
+                  if (langPref() == "auto") {
+                      val other = if (l.startsWith("ar")) "en-US" else "ar-SA"
+                      i.putExtra(RecognizerIntent.EXTRA_ADDITIONAL_LANGUAGES, arrayOf(other))
+                  }
                   i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                   i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                   i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
@@ -341,11 +578,18 @@ jobs:
                           stopSelf()
                           return
                       }
+                      if (speaking) {
+                          restartLater(300)
+                          return
+                      }
                       val quiet = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                       fails = if (quiet) 0 else fails + 1
-                      if (fails == 4) Bus.add("تعذّر الاستماع (رمز $error). تحقق من الإنترنت ومن خدمة الصوت في Google.")
+                      if (quiet && langPref() == "auto" && Bus.state == "sleep") {
+                          autoLang = if (autoLang.startsWith("ar")) "en-US" else "ar-SA"
+                      }
+                      if (fails == 4) Bus.add("تعذّر الاستماع (رمز " + error + "). تحقق من الإنترنت ومن خدمة الصوت في Google.")
                       if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || fails > 3) resetRec()
-                      restartLater(if (fails > 3) 2000 else if (fails > 0) 1000 else 250)
+                      restartLater(if (fails > 3) 2000L else if (fails > 0) 1000L else 250L)
                   }
 
                   override fun onResults(results: Bundle?) {
@@ -360,117 +604,226 @@ jobs:
               }
 
               private fun handle(b: Bundle?, final: Boolean) {
-                  val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: return
+                  val list = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+                  if (list.isEmpty()) return
+                  val t = list[0].trim()
                   if (t.isEmpty()) return
                   Bus.heard = t
                   Bus.notifyChange()
-                  if (Bus.state != "sleep" && isSleep(t)) {
-                      goSleep("صوتي")
-                      cancelAndRestart()
-                      return
+                  val ns = list.map { norm(it) }
+                  if (langPref() == "auto" && (final || Bus.state == "sleep")) {
+                      if (hasAr(t)) {
+                          autoLang = "ar-SA"
+                      } else if (t.any { it in 'a'..'z' || it in 'A'..'Z' }) {
+                          autoLang = "en-US"
+                      }
                   }
                   if (Bus.state == "sleep") {
-                      if (isWake(t)) {
+                      if (ns.any { isWake(it) }) {
                           wakeUp("صوتي")
                           cancelAndRestart()
                       }
                       return // في السكون نتجاهل كل ما عدا عبارة التنبيه
                   }
-                  if (final && Bus.state == "awake") {
-                      val clean = t.replace(WAKE, "").replace(WAKE_AR, "").trim()
-                      if (clean.isNotEmpty()) ask(clean)
+                  if (ns.any { isSleep(it) }) {
+                      goSleep("صوتي")
+                      cancelAndRestart()
+                      return
+                  }
+                  if (ns.any { isWake(it) }) return // عبارة التنبيه ليست سؤالاً
+                  if (final && Bus.state == "awake") ask(t)
+              }
+
+              // ---------- الكلام (الميكروفون يتوقف أثناء النطق ثم يعود) ----------
+              private fun say(text: String) {
+                  if (!ttsReady || !sp().getBoolean("voice", true)) {
+                      speaking = false
+                      if (Bus.state != "sleep") setState("awake")
+                      return
+                  }
+                  val want = if (hasAr(text)) Locale("ar") else Locale.US
+                  val lr = tts?.setLanguage(want)
+                  if ((lr == TextToSpeech.LANG_MISSING_DATA || lr == TextToSpeech.LANG_NOT_SUPPORTED) && !ttsWarned) {
+                      ttsWarned = true
+                      Bus.add("صوت النطق للغة (" + want.language + ") غير مثبت. ثبّته من إعدادات الهاتف > تحويل النص إلى كلام.")
+                  }
+                  speaking = true
+                  setState("speaking")
+                  try { rec?.cancel() } catch (e: Exception) {} // لا يسمع التطبيق صوته
+                  curUtt = "u" + System.nanoTime()
+                  main.removeCallbacks(ttsWatch)
+                  main.postDelayed(ttsWatch, 4000L + text.length * 110L)
+                  tts?.speak(text.take(3900), TextToSpeech.QUEUE_FLUSH, null, curUtt)
+              }
+
+              private fun interruptSpeech() {
+                  main.removeCallbacks(ttsWatch)
+                  if (speaking) {
+                      try { tts?.stop() } catch (e: Exception) {}
+                      speaking = false
                   }
               }
 
-              // ---------- الكلام ----------
-              private fun say(text: String) {
-                  if (!ttsReady) return
-                  val ar = text.any { it in '\u0600'..'\u06FF' }
-                  tts?.setLanguage(if (ar) Locale("ar") else Locale.US)
-                  speaking = true
-                  setState("speaking")
-                  try { rec?.cancel() } catch (e: Exception) {} // نوقف الاستماع أثناء الكلام حتى لا يسمع صوته
-                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
-              }
-
               private fun speechFinished() {
+                  main.removeCallbacks(ttsWatch)
                   if (!speaking) return
                   speaking = false
                   if (Bus.state == "speaking") setState("awake")
-                  restartLater(400)
+                  restartLater(450)
               }
 
-              // ---------- الذكاء الاصطناعي ----------
+              // ---------- الإجابات ----------
+              /** يقيس تشابه سؤالين (بعد التطبيع) لاكتشاف التكرار حتى لو اختلفت كلمة أو كلمتان. */
+              private fun similar(a: String, b: String): Boolean {
+                  if (a == b) return true
+                  val x = a.split(" ").filter { it.isNotEmpty() }.toSet()
+                  val y = b.split(" ").filter { it.isNotEmpty() }.toSet()
+                  if (x.isEmpty() || y.isEmpty()) return false
+                  val inter = x.intersect(y).size.toDouble()
+                  val uni = x.union(y).size.toDouble()
+                  return inter / uni >= 0.7
+              }
+
               private fun ask(text: String) {
                   val my = ++epoch
+                  interruptSpeech()
                   setState("thinking")
-                  Bus.add("أنت: $text")
-                  val key = getSharedPreferences("jess", Context.MODE_PRIVATE).getString("key", "") ?: ""
-                  val snap = ArrayList(history)
+                  Bus.add("أنت: " + text)
+
+                  // عدّاد التكرار: لا يغيّر الإجابة أبداً، فقط يمنع خلط الذاكرة ويُظهر تنبيهاً بعد 4 مرات
+                  val n = norm(text)
+                  if (lastQ.isNotEmpty() && similar(n, lastQ)) repeatCount++ else repeatCount = 1
+                  lastQ = n
+                  Bus.notice = if (repeatCount > 4) {
+                      "تكرر هذا السؤال " + repeatCount + " مرات. سأجيب كاملاً في كل مرة، ويمكنك أيضاً استعمال زر «إعادة الإجابة الكاملة»."
+                  } else {
+                      ""
+                  }
+                  Bus.notifyChange()
+
+                  val key = sp().getString("gemini_key", "") ?: ""
+                  val isRepeat = repeatCount > 1
+                  // مع التكرار يُرسل السؤال كطلب مستقل بلا ذاكرة حتى لا يختصر Gemini أو يحيل إلى إجابة سابقة
+                  val snap = if (isRepeat) ArrayList<Pair<String, String>>() else ArrayList(history)
                   Thread {
                       var reply: String? = null
                       var err: String? = null
                       try {
-                          reply = if (key.isBlank()) {
-                              "Demo mode. I heard: $text. Add an API key in the app for real answers."
-                          } else {
-                              callApi(key, text, snap)
-                          }
+                          reply = answer(text, key, snap)
                       } catch (e: Exception) {
-                          err = e.message ?: e.javaClass.simpleName
+                          err = Ai.why(e)
                       }
                       val r = reply
                       val e = err
                       main.post {
                           if (my != epoch || Bus.state == "sleep") return@post
                           if (r == null) {
-                              Bus.add("خطأ: $e")
-                              setState("awake")
+                              Bus.add("خطأ: " + (e ?: ""))
+                              say(
+                                  if (hasAr(text)) "تعذر الحصول على إجابة. تحقق من المفتاح أو من الإنترنت."
+                                  else "I could not get an answer. Check the key or the internet."
+                              )
                               return@post
                           }
-                          Bus.add("Jess: $r")
-                          history.add(Pair("user", text))
-                          history.add(Pair("assistant", r))
-                          while (history.size > 8) history.removeAt(0)
+                          Bus.add("Jess: " + r)
+                          lastFull = r
+                          if (!isRepeat) {
+                              history.add(Pair("user", text))
+                              history.add(Pair("assistant", r))
+                              while (history.size > 6) history.removeAt(0)
+                          }
                           say(r)
-                          if (!speaking) setState("awake")
                       }
                   }.start()
               }
 
-              private fun callApi(key: String, text: String, hist: List<Pair<String, String>>): String {
-                  val msgs = JSONArray()
-                  for (p in hist) msgs.put(JSONObject().put("role", p.first).put("content", p.second))
-                  msgs.put(JSONObject().put("role", "user").put("content", text))
-                  val body = JSONObject()
-                      .put("model", "claude-sonnet-4-6")
-                      .put("max_tokens", 400)
-                      .put("system", SYSTEM)
-                      .put("messages", msgs)
-                  val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
-                  c.requestMethod = "POST"
-                  c.connectTimeout = 15000
-                  c.readTimeout = 40000
-                  c.doOutput = true
-                  c.setRequestProperty("content-type", "application/json")
-                  c.setRequestProperty("x-api-key", key)
-                  c.setRequestProperty("anthropic-version", "2023-06-01")
-                  c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                  val code = c.responseCode
-                  val stream = if (code in 200..299) c.inputStream else c.errorStream
-                  val s = stream.bufferedReader().use { it.readText() }
-                  if (code !in 200..299) {
-                      val msg = try { JSONObject(s).getJSONObject("error").getString("message") } catch (e: Exception) { s.take(120) }
-                      throw Exception("API $code: $msg")
+              /** يعيد نطق وعرض آخر إجابة كاملة كما هي، بلا أي طلب جديد. */
+              private fun replayLast() {
+                  if (lastFull.isBlank()) {
+                      Bus.add("لا توجد إجابة سابقة لإعادتها.")
+                      return
                   }
-                  val arr = JSONObject(s).getJSONArray("content")
-                  val sb = StringBuilder()
-                  for (i in 0 until arr.length()) {
-                      val b = arr.getJSONObject(i)
-                      if (b.optString("type") == "text") sb.append(b.optString("text"))
-                  }
-                  return sb.toString().trim()
+                  epoch++
+                  interruptSpeech()
+                  if (Bus.state == "sleep") setState("awake")
+                  Bus.add("إعادة الإجابة الكاملة")
+                  Bus.add("Jess: " + lastFull)
+                  say(lastFull)
               }
+
+              private fun answer(text: String, key: String, hist: List<Pair<String, String>>): String {
+                  val n = norm(text)
+                  val tr = Regex("^\\s*(?:translate|ترجم|ترجمي)\\s+(.+)", RegexOption.IGNORE_CASE).find(text)
+                  if (tr != null) {
+                      return try {
+                          Ai.translate(tr.groupValues[1].trim())
+                      } catch (e: Exception) {
+                          if (hasAr(text)) "تعذرت الترجمة. تحقق من الإنترنت." else "Translation failed. Check your internet connection."
+                      }
+                  }
+                  val loc = localAnswer(text, n)
+                  if (loc != null) return loc
+                  if (key.isBlank()) return hint(text)
+                  return Ai.call(key, text, hist)
+              }
+
+              private fun has(n: String, pattern: String): Boolean = Regex(pattern).containsMatchIn(n)
+
+              private fun fixDigits(s: String): String {
+                  val sb = StringBuilder()
+                  for (c in s) sb.append(if (c in '٠'..'٩') ('0' + (c - '٠')) else c)
+                  return sb.toString()
+              }
+
+              private fun fmt(v: Double): String =
+                  if (v == Math.floor(v) && Math.abs(v) < 1e12) v.toLong().toString()
+                  else String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
+
+              private fun calc(s: String): Double? = try {
+                  val v = ExprParser(s).expr()
+                  if (v.isNaN() || v.isInfinite()) null else v
+              } catch (e: Exception) {
+                  null
+              }
+
+              /** مساعد محلي يعمل بلا إنترنت وبلا مفتاح: الوقت والتاريخ والحساب والتحية. */
+              private fun localAnswer(text: String, n: String): String? {
+                  val ar = hasAr(text)
+                  val loc = if (ar) Locale("ar") else Locale.US
+                  if (has(n, "what is the time|what s the time|what time is it|current time|كم الساعه|الساعه كم|الساعه الان|كم الوقت")) {
+                      val t = SimpleDateFormat("h:mm a", loc).format(Date())
+                      return if (ar) "الساعة الآن " + t else "It is " + t
+                  }
+                  if (has(n, "\\bdate\\b|what day|التاريخ|اي يوم|ما اليوم|اليوم كم")) {
+                      val d = SimpleDateFormat("EEEE d MMMM yyyy", loc).format(Date())
+                      return if (ar) "اليوم " + d else "Today is " + d
+                  }
+                  val t2 = fixDigits(text)
+                      .replace(Regex("(\\d)\\s*[x×]\\s*(\\d)", RegexOption.IGNORE_CASE), "\$1*\$2")
+                      .replace("÷", "/")
+                      .replace(Regex("\\bplus\\b|زائد"), "+")
+                      .replace(Regex("\\bminus\\b|ناقص"), "-")
+                      .replace(Regex("\\btimes\\b|multiplied by|ضرب"), "*")
+                      .replace(Regex("divided by|\\bover\\b|قسمة|قسمه|على"), "/")
+                  val mm = Regex("-?\\d+(?:\\.\\d+)?(?:\\s*[+\\-*/]\\s*-?\\d+(?:\\.\\d+)?)+").find(t2)
+                  if (mm != null) {
+                      val v = calc(mm.value)
+                      if (v != null) return (if (ar) "الناتج " else "The result is ") + fmt(v)
+                  }
+                  if (has(n, "^(?:hi|hello|hey|good morning|good evening)\\b|مرحبا|اهلا|السلام عليكم|صباح الخير|مساء الخير"))
+                      return if (ar) "أهلاً! كيف أساعدك؟" else "Hi! How can I help?"
+                  if (has(n, "who are you|your name|من انت|ما اسمك|اسمك"))
+                      return if (ar) "أنا جيس، مساعدك الصوتي." else "I'm Jess, your voice assistant."
+                  if (has(n, "\\bhelp\\b|what can you do|ساعدني|مساعده|ماذا تستطيع|ماذا يمكنك"))
+                      return if (ar) "أستطيع إخبارك بالوقت والتاريخ، وحل العمليات الحسابية، والترجمة. ومع مفتاح Gemini أجيب عن أي سؤال."
+                      else "I can tell the time and date, do math, and translate. With a Gemini key I can answer anything."
+                  if (has(n, "thank|شكرا")) return if (ar) "العفو!" else "You're welcome!"
+                  return null
+              }
+
+              private fun hint(text: String): String =
+                  if (hasAr(text)) "لا يوجد مفتاح Gemini بعد، فلا أستطيع الإجابة عن الأسئلة المفتوحة. أضف المفتاح في خانة مفتاح Gemini داخل التطبيق. وأستطيع الآن الإجابة عن الوقت والتاريخ والحساب والترجمة."
+                  else "There is no Gemini key yet, so I cannot answer open questions. Add the key in the Gemini key field in the app. Meanwhile I can answer time, date, math and translation."
           }
           JESS_EOF
           cat > app/src/main/java/com/jess/app/MainActivity.kt <<'JESS_EOF'
@@ -491,15 +844,19 @@ jobs:
           import android.widget.TextView
 
           class MainActivity : Activity() {
+
               private lateinit var status: TextView
               private lateinit var heard: TextView
+              private lateinit var noticeView: TextView
               private lateinit var logView: TextView
               private lateinit var btnRun: Button
               private lateinit var btnLang: Button
+              private lateinit var btnVoice: Button
               private lateinit var key: EditText
 
               private fun prefs() = getSharedPreferences("jess", MODE_PRIVATE)
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
               private fun lp() = LinearLayout.LayoutParams(
                   LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
               ).also { it.topMargin = dp(10) }
@@ -509,6 +866,19 @@ jobs:
                   b.text = label
                   b.setOnClickListener { onClick() }
                   return b
+              }
+
+              private fun row(vararg v: View): LinearLayout {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.HORIZONTAL
+                  for (x in v) r.addView(x, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  return r
+              }
+
+              private fun langLabel(): String = when (prefs().getString("lang", "auto")) {
+                  "ar-SA" -> "العربية"
+                  "en-US" -> "English"
+                  else -> "تلقائي"
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -532,38 +902,103 @@ jobs:
                   heard.textSize = 14f
                   root.addView(heard, lp())
 
+                  noticeView = TextView(this)
+                  noticeView.textSize = 14f
+                  noticeView.setTextColor(0xFFD98200.toInt())
+                  root.addView(noticeView, lp())
+
                   btnRun = btn("") {
                       saveKey()
-                      if (Bus.running) send(ListenService.ACTION_STOP) else requestAndStart()
+                      if (Bus.running) send(ListenService.ACTION_STOP, null) else requestAndStart()
                   }
                   root.addView(btnRun, lp())
 
-                  val row = LinearLayout(this)
-                  row.orientation = LinearLayout.HORIZONTAL
-                  val wake = btn("إيقاظ يدوي") {
+                  val wake = btn("تفعيل") {
                       saveKey()
-                      if (Bus.running) send(ListenService.ACTION_WAKE) else Bus.add("شغّل الاستماع الدائم أولاً.")
+                      if (Bus.running) send(ListenService.ACTION_WAKE, null) else Bus.add("شغّل الاستماع الدائم أولاً.")
                   }
-                  val sleep = btn("سكون يدوي") {
-                      if (Bus.running) send(ListenService.ACTION_SLEEP)
+                  val sleep = btn("إيقاف مؤقت") {
+                      if (Bus.running) send(ListenService.ACTION_SLEEP, null)
                   }
-                  row.addView(wake, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                  row.addView(sleep, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                  root.addView(row, lp())
+                  root.addView(row(wake, sleep), lp())
 
                   btnLang = btn("") {
                       val p = prefs()
-                      val next = if (p.getString("lang", "en-US") == "ar-SA") "en-US" else "ar-SA"
+                      val next = when (p.getString("lang", "auto")) {
+                          "auto" -> "en-US"
+                          "en-US" -> "ar-SA"
+                          else -> "auto"
+                      }
                       p.edit().putString("lang", next).apply()
                       refresh()
                   }
-                  root.addView(btnLang, lp())
+                  btnVoice = btn("") {
+                      val p = prefs()
+                      p.edit().putBoolean("voice", !p.getBoolean("voice", true)).apply()
+                      refresh()
+                  }
+                  root.addView(row(btnLang, btnVoice), lp())
+
+                  val replay = btn("إعادة الإجابة الكاملة") {
+                      if (Bus.running) send(ListenService.ACTION_REPLAY, null) else Bus.add("شغّل الاستماع الدائم أولاً.")
+                  }
+                  root.addView(replay, lp())
+
+                  val input = EditText(this)
+                  input.hint = "اكتب سؤالاً للتجربة"
+                  input.setSingleLine(true)
+                  val sendBtn = btn("إرسال") {
+                      val t = input.text.toString().trim()
+                      if (t.isNotEmpty()) {
+                          if (Bus.running) {
+                              send(ListenService.ACTION_ASK, t)
+                              input.setText("")
+                          } else {
+                              Bus.add("شغّل الاستماع الدائم أولاً.")
+                          }
+                      }
+                  }
+                  val inputRow = LinearLayout(this)
+                  inputRow.orientation = LinearLayout.HORIZONTAL
+                  inputRow.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 3f))
+                  inputRow.addView(sendBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(inputRow, lp())
 
                   key = EditText(this)
-                  key.hint = "مفتاح Anthropic API (اختياري)"
+                  key.hint = "مفتاح Gemini API (من Google AI Studio)"
                   key.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                  key.setText(prefs().getString("key", ""))
+                  key.setText(prefs().getString("gemini_key", ""))
                   root.addView(key, lp())
+
+                  val saveBtn = btn("حفظ المفتاح") {
+                      saveKey()
+                      Bus.add("تم حفظ المفتاح.")
+                  }
+                  val testBtn = btn("اختبار المفتاح") {
+                      val k = key.text.toString().trim()
+                      if (k.isEmpty()) {
+                          Bus.add("أدخل المفتاح أولاً.")
+                      } else {
+                          saveKey()
+                          Bus.add("جارٍ اختبار المفتاح…")
+                          Thread {
+                              val msg = try {
+                                  Ai.call(k, "Reply with OK", emptyList())
+                                  "المفتاح يعمل ✓"
+                              } catch (e: Exception) {
+                                  "فشل اختبار المفتاح: " + Ai.why(e)
+                              }
+                              Bus.add(msg)
+                          }.start()
+                      }
+                  }
+                  root.addView(row(saveBtn, testBtn), lp())
+
+                  val clearBtn = btn("مسح السجل") {
+                      Bus.clear()
+                      if (Bus.running) send(ListenService.ACTION_CLEAR, null)
+                  }
+                  root.addView(clearBtn, lp())
 
                   logView = TextView(this)
                   logView.textSize = 15f
@@ -572,7 +1007,8 @@ jobs:
                   val note = TextView(this)
                   note.textSize = 13f
                   note.text = "لكي يستمر الاستماع والشاشة مقفلة: إعدادات أندرويد > التطبيقات > Jess > البطارية > اختر «غير مقيّد». " +
-                      "أثناء كلام Jess يتوقف الاستماع لحظات، فاستعمل زر «سكون» في الإشعار إن أردت قطعه."
+                      "أثناء كلام Jess يتوقف الاستماع لحظات ثم يعود تلقائياً، واستعمل «إيقاف مؤقت» لقطع الكلام. " +
+                      "الإجابات المفتوحة تأتي من Gemini عبر مفتاحك. وبدون مفتاح يجيب Jess محلياً عن الوقت والتاريخ والحساب والترجمة فقط."
                   root.addView(note, lp())
 
                   val scroll = ScrollView(this)
@@ -593,11 +1029,13 @@ jobs:
               }
 
               private fun saveKey() {
-                  prefs().edit().putString("key", key.text.toString().trim()).apply()
+                  prefs().edit().putString("gemini_key", key.text.toString().trim()).apply()
               }
 
-              private fun send(action: String) {
-                  startService(Intent(this, ListenService::class.java).setAction(action))
+              private fun send(action: String, text: String?) {
+                  val i = Intent(this, ListenService::class.java).setAction(action)
+                  if (text != null) i.putExtra(ListenService.EXTRA_TEXT, text)
+                  startService(i)
               }
 
               private fun requestAndStart() {
@@ -636,9 +1074,12 @@ jobs:
                   }
                   status.text = if (Bus.running) label else "الاستماع متوقف"
                   status.setTextColor(if (Bus.running) color else gray)
+                  noticeView.text = Bus.notice
+                  noticeView.visibility = if (Bus.notice.isEmpty()) View.GONE else View.VISIBLE
                   heard.text = if (Bus.heard.isEmpty()) "" else "سمعت: «" + Bus.heard + "»"
                   btnRun.text = if (Bus.running) "إيقاف الاستماع الدائم" else "تشغيل الاستماع الدائم"
-                  btnLang.text = "لغة التعرف: " + (if (prefs().getString("lang", "en-US") == "ar-SA") "العربية" else "English")
+                  btnLang.text = "اللغة: " + langLabel()
+                  btnVoice.text = if (prefs().getBoolean("voice", true)) "الصوت: يعمل" else "الصوت: صامت"
                   synchronized(Bus.log) { logView.text = Bus.log.joinToString("\n\n") }
               }
           }
