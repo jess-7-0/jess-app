@@ -8,6 +8,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -285,7 +286,8 @@ jobs:
 
               fun expr(): Double {
                   var v = term()
-                  while (true) {
+                  var go = true
+                  while (go) {
                       ws()
                       if (i < s.length && s[i] == '+') {
                           i++
@@ -294,14 +296,16 @@ jobs:
                           i++
                           v -= term()
                       } else {
-                          return v
+                          go = false
                       }
                   }
+                  return v
               }
 
               fun term(): Double {
                   var v = num()
-                  while (true) {
+                  var go = true
+                  while (go) {
                       ws()
                       if (i < s.length && s[i] == '*') {
                           i++
@@ -310,9 +314,10 @@ jobs:
                           i++
                           v /= num()
                       } else {
-                          return v
+                          go = false
                       }
                   }
+                  return v
               }
 
               fun num(): Double {
@@ -340,7 +345,6 @@ jobs:
                   const val ACTION_ASK = "com.jess.app.ASK"
                   const val ACTION_CLEAR = "com.jess.app.CLEAR"
                   const val ACTION_REPLAY = "com.jess.app.REPLAY"
-                  const val EXTRA_TEXT = "text"
                   private const val CHANNEL = "jess_listen"
 
                   // أي كلمة تشبه الاسم تُقبل لأن التعرف على الصوت يخطئ في سماع Jess أحياناً
@@ -352,7 +356,7 @@ jobs:
                       "(?:stop(?: it)?|go to sleep|sleep|shut up|be quiet|good ?night|وقف|توقف|ايقاف|اوقف|نام|نم|اسكت|ستوب|ستاب|غو تو سليب|جو تو سليب|قو تو سليب) ?(?:يا )?" + NAME
                   )
                   private val SLEEP_BARE = Regex(
-                      "^(?:stop(?: it)?|go to sleep|sleep|shut up|be quiet|وقف|توقف|ايقاف|اوقف|نام|نم|اسكت|ستوب)$"
+                      "^(?:stop(?: it)?|go to sleep|sleep|shut up|be quiet|وقف|توقف|ايقاف|اوقف|نام|نم|اسكت|ستوب)\$"
                   )
               }
 
@@ -423,7 +427,7 @@ jobs:
                       }
                       ACTION_REPLAY -> replayLast()
                       ACTION_ASK -> {
-                          val t = intent?.getStringExtra("text")?.trim() ?: ""  
+                          val t = intent?.getStringExtra("jess_text")?.trim() ?: ""
                           if (t.isNotEmpty()) {
                               if (Bus.state == "sleep") setState("awake")
                               ask(t)
@@ -537,8 +541,14 @@ jobs:
                       return
                   }
                   if (rec == null) {
-                      rec = SpeechRecognizer.createSpeechRecognizer(this)
-                      rec?.setRecognitionListener(listener)
+                      try {
+                          rec = SpeechRecognizer.createSpeechRecognizer(this)
+                          rec?.setRecognitionListener(listener)
+                      } catch (e: Exception) {
+                          rec = null
+                          restartLater(2000)
+                          return
+                      }
                   }
                   val l = lang()
                   val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -546,7 +556,7 @@ jobs:
                   i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, l)
                   if (langPref() == "auto") {
                       val other = if (l.startsWith("ar")) "en-US" else "ar-SA"
-                      i.putExtra(RecognizerIntent.EXTRA_ADDITIONAL_LANGUAGES, arrayOf(other))
+                      i.putExtra("android.speech.extra.ADDITIONAL_LANGUAGES", arrayOf(other))
                   }
                   i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                   i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
@@ -594,16 +604,16 @@ jobs:
 
                   override fun onResults(results: Bundle?) {
                       fails = 0
-                      handle(results, true)
+                      try { handle(results, true) } catch (e: Exception) { Bus.add("خطأ داخلي: " + (e.message ?: "")) }
                       restartLater(250)
                   }
 
                   override fun onPartialResults(partialResults: Bundle?) {
-                      handle(partialResults, false)
+                      try { handle(partialResults, false) } catch (e: Exception) { Bus.add("خطأ داخلي: " + (e.message ?: "")) }
                   }
               }
 
-              private fun handle(b: Bundle?, final: Boolean) {
+              private fun handle(b: Bundle?, isFinal: Boolean) {
                   val list = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
                   if (list.isEmpty()) return
                   val t = list[0].trim()
@@ -611,7 +621,7 @@ jobs:
                   Bus.heard = t
                   Bus.notifyChange()
                   val ns = list.map { norm(it) }
-                  if (langPref() == "auto" && (final || Bus.state == "sleep")) {
+                  if (langPref() == "auto" && (isFinal || Bus.state == "sleep")) {
                       if (hasAr(t)) {
                           autoLang = "ar-SA"
                       } else if (t.any { it in 'a'..'z' || it in 'A'..'Z' }) {
@@ -631,7 +641,7 @@ jobs:
                       return
                   }
                   if (ns.any { isWake(it) }) return // عبارة التنبيه ليست سؤالاً
-                  if (final && Bus.state == "awake") ask(t)
+                  if (isFinal && Bus.state == "awake") ask(t)
               }
 
               // ---------- الكلام (الميكروفون يتوقف أثناء النطق ثم يعود) ----------
@@ -653,7 +663,11 @@ jobs:
                   curUtt = "u" + System.nanoTime()
                   main.removeCallbacks(ttsWatch)
                   main.postDelayed(ttsWatch, 4000L + text.length * 110L)
-                  tts?.speak(text.take(3900), TextToSpeech.QUEUE_FLUSH, null, curUtt)
+                  try {
+                      tts?.speak(text.take(3900), TextToSpeech.QUEUE_FLUSH, null, curUtt)
+                  } catch (e: Exception) {
+                      speechFinished()
+                  }
               }
 
               private fun interruptSpeech() {
@@ -1034,7 +1048,7 @@ jobs:
 
               private fun send(action: String, text: String?) {
                   val i = Intent(this, ListenService::class.java).setAction(action)
-                  if (text != null) i.putExtra(ListenService.EXTRA_TEXT, text)
+                  if (text != null) i.putExtra("jess_text", text)
                   startService(i)
               }
 
@@ -1090,6 +1104,7 @@ jobs:
         with:
           name: Jess-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
