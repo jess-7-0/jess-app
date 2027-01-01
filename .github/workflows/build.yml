@@ -423,7 +423,7 @@ jobs:
                       }
                       ACTION_REPLAY -> replayLast()
                       ACTION_ASK -> {
-                          val t = intent?.getStringExtra(EXTRA_TEXT)?.trim() ?: ""
+                          val t = intent?.getStringExtra("text")?.trim() ?: ""  
                           if (t.isNotEmpty()) {
                               if (Bus.state == "sleep") setState("awake")
                               ask(t)
